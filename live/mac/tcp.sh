@@ -4,7 +4,10 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 mode=${1:-probe}
-case "$mode" in probe|dry|app) ;; *) echo 'Usage: tcp.sh [probe|dry|app]' >&2; exit 2 ;; esac
+if [[ $mode != probe && $mode != dry && $mode != app ]]; then
+    echo 'Usage: tcp.sh [probe|dry|app]' >&2
+    exit 2
+fi
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo 'Install Rust and Cargo on this Mac first.' >&2; exit 1; }
 export CARGO_TARGET_DIR="$PWD/../net/target"
@@ -35,7 +38,9 @@ result=$(../net/target/release/livenet probe "$relay")
 echo "$result"
 [[ $result == "$relay "* && $result != *closed* ]] || exit 1
 echo 'TCP authenticated (round trip in ms)'
-case "$mode" in
-    dry) Live.app/Contents/MacOS/Live run --relay "$relay" --size 1280x736 --dry --seconds 20 --say 'Describe the visible screen briefly. Do not click or type. Finish with done.' ;;
-    app) Live.app/Contents/MacOS/Live app --relay "$relay" --size 1280x736 ;;
-esac
+if [[ $mode == dry ]]; then
+    Live.app/Contents/MacOS/Live run --relay "$relay" --size 1280x736 --dry --seconds 20 \
+        --say 'Describe the visible screen briefly. Do not click or type. Finish with done.'
+elif [[ $mode == app ]]; then
+    Live.app/Contents/MacOS/Live app --relay "$relay" --size 1280x736
+fi

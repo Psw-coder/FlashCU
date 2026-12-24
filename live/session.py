@@ -345,7 +345,9 @@ class Frames:
         from PIL import Image
         image = Image.frombuffer("RGB", (w, h), bytes(raw), "raw", "RGB", 0, 1)
         ids = self.engine.renderer.get_tokenizer().encode("<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)
-        out = self.engine.renderer._process_multimodal(ids, {"image": [image]}, {"image": [f"frame-{w}x{h}"]}, None, skip_mm_cache=True)
+        # skip_mm_cache still allows vLLM's processor-only cache. Let vLLM
+        # hash the image so same-size frames never reuse warm-up pixels.
+        out = self.engine.renderer._process_multimodal(ids, {"image": [image]}, None, None, skip_mm_cache=True)
         item = out["mm_kwargs"]["image"][0]
         return item
 

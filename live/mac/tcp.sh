@@ -10,6 +10,7 @@ if [[ $mode != probe && $mode != dry && $mode != app ]]; then
 fi
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo 'Install Rust and Cargo on this Mac first.' >&2; exit 1; }
+export MACOSX_DEPLOYMENT_TARGET=26.0
 export CARGO_TARGET_DIR="$PWD/../net/target"
 cargo build --manifest-path ../net/Cargo.toml --release --locked
 if [[ $mode != probe ]]; then
@@ -20,8 +21,11 @@ if [[ $mode != probe ]]; then
 fi
 host=${LIVE_SSH_HOST:-cecilia@127.0.0.1}
 port=${LIVE_SSH_PORT:-2222}
-local_port=${LIVE_FORWARD_PORT:-19000}
-relay="tcp://127.0.0.1:$local_port"
+if [[ -n ${LIVE_FORWARD_PORT:-} ]]; then
+    ports=("$LIVE_FORWARD_PORT")
+else
+    ports=({19000..19019})
+fi
 tmp=$(mktemp -d /tmp/live-tcp.XXXXXXXX)
 ssh_args=(-S "$tmp/mux" -p "$port")
 cleanup() {
@@ -29,8 +33,21 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
-ssh "${ssh_args[@]}" -MNf -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
-    -L "127.0.0.1:${local_port}:127.0.0.1:9000" "$host"
+# Authenticate once. Ask this private SSH master to bind each candidate
+# directly so a busy port cannot redirect Live into another process.
+ssh "${ssh_args[@]}" -MNf -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$host"
+relay=''
+for local_port in "${ports[@]}"; do
+    if ssh "${ssh_args[@]}" -O forward -L "127.0.0.1:${local_port}:127.0.0.1:9000" "$host" 2>"$tmp/forward.log"; then
+        relay="tcp://127.0.0.1:$local_port"
+        break
+    fi
+done
+if [[ -z $relay ]]; then
+    cat "$tmp/forward.log" >&2
+    echo 'SSH forwarding failed. Check local port availability and SSH forwarding permissions.' >&2
+    exit 1
+fi
 LIVE_KEY=$(ssh "${ssh_args[@]}" "$host" 'cd /data/disk1/projects/psw/FlashCUA/live/.local-run && test -f ready && grep -qx tcp transport && cat key') || { echo 'TCP server not ready' >&2; exit 1; }
 [[ -n $LIVE_KEY ]] || exit 1
 export LIVE_KEY

@@ -166,6 +166,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "reed-solomon-simd",
+ "ring",
  "rustls",
  "tokio",
 ]

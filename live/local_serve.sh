@@ -30,6 +30,7 @@ fi
 PYTHON="${PYTHON:-$ROOT/.venv-local/bin/python}"
 if [[ ! -x "$PYTHON" ]]; then PYTHON="python3"; fi
 PORT="${LIVE_PORT:-9000}"
+export LIVE_TRANSPORT="${LIVE_TRANSPORT:-quic}"
 TP="${LOCAL_TP:-4}"
 MAX_MODEL_LEN="${LOCAL_MAX_MODEL_LEN:-32768}"
 GPU_MEMORY_UTILIZATION="${LOCAL_GPU_MEMORY_UTILIZATION:-0.80}"
@@ -48,7 +49,7 @@ is_running() {
 }
 
 build_net() {
-    if [[ ! -f "$NET_LIB" ]]; then
+    if [[ ! -f "$NET_LIB" || "$LIVE_TRANSPORT" == tcp ]]; then
         if [[ -x "$ROOT/.rust-env/bin/cargo" ]]; then
             PATH="$ROOT/.rust-env/bin:$PATH" "$LIVE_DIR/net/build.sh" -q
         else
@@ -96,10 +97,12 @@ vllm_args() {
 }
 
 start_server() {
+    [[ "$LIVE_TRANSPORT" == tcp || "$LIVE_TRANSPORT" == quic ]] || fail "choose tcp or quic"
     mkdir -p "$RUN_DIR"
     build_net
     check_environment
     if is_running; then
+        [[ "$(cat "$RUN_DIR/transport" 2>/dev/null || echo quic)" == "$LIVE_TRANSPORT" ]] || fail "stop the existing server before switching transport"
         echo "local FlashCUA server is already running, pid $(cat "$PID_FILE")"
         return 0
     fi
@@ -113,6 +116,10 @@ JSON
     touch "$RUN_DIR/go"
 
     export LIVENET="$NET_LIB"
+    if [[ "$LIVE_TRANSPORT" == tcp && ! -s "$RUN_DIR/key" ]]; then
+        "$PYTHON" -c 'import secrets;print(secrets.token_hex(32))' > "$RUN_DIR/key"
+    fi
+    echo "$LIVE_TRANSPORT" > "$RUN_DIR/transport"
     if [[ -f "$RUN_DIR/key" ]]; then export LIVE_KEY="$(cat "$RUN_DIR/key")"; fi
     export LIVE_PORT="$PORT"
     export PYTHONUNBUFFERED=1
@@ -166,9 +173,13 @@ stop_server() {
     fi
     local pid
     pid="$(cat "$PID_FILE")"
+    # The engine inherits the listening socket. Wait for it to release the port too.
+    local engine
+    engine="$(ps --ppid "$pid" -o pid=,comm= | awk '$2 ~ /^VLLM::EngineCor/ {print $1; exit}' || true)"
+    if [[ -n "$engine" ]]; then kill -TERM "$engine" 2>/dev/null || true; fi
     kill "$pid" 2>/dev/null || true
     for _ in $(seq 1 30); do
-        kill -0 "$pid" 2>/dev/null || break
+        if ! kill -0 "$pid" 2>/dev/null && ! kill -0 "${engine:-missing}" 2>/dev/null; then break; fi
         sleep 1
     done
     if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
@@ -181,6 +192,10 @@ run_client() {
     start_server
     export LIVE_RUN="$RUN_DIR"
     export LIVENET_LIB="$NET_LIB"
+    if [[ "$LIVE_TRANSPORT" == tcp ]]; then
+        export LIVE_KEY="$(cat "$RUN_DIR/key")"
+        set -- --relay "tcp://127.0.0.1:$PORT" "$@"
+    fi
     exec "$PYTHON" "$LIVE_DIR/cli.py" run "$@"
 }
 

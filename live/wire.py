@@ -1,6 +1,7 @@
 """What goes over the connection, and the connection itself (net/, through ctypes). Used by the server and the test client."""
 import ctypes as C
 import json
+import os
 import struct
 import threading
 import zlib
@@ -89,7 +90,13 @@ class Net:
         if not p: raise ConnectionError("could not connect")
         return Link(self.l, p)
 
-    def listen(self, port): return self.l.ln_listen(port)
+    def listen(self, port):
+        if os.getenv("LIVE_TRANSPORT") == "tcp" and not hasattr(self.l, "ln_tcp_version"):
+            raise RuntimeError("rebuild livenet for TCP support")
+        handle = self.l.ln_listen(port)
+        if not handle:
+            raise OSError(f"could not start Live listener on port {port}")
+        return handle
     def accept(self, listener, ms): p = self.l.ln_accept(listener, ms); return Link(self.l, p) if p else None
 
 

@@ -54,7 +54,7 @@ impl Default for Opts { fn default() -> Self { Opts { spare: 0.06, copy_after: D
 #[derive(Default)]
 pub struct Stats { pub rebuilt: AtomicU64, pub asked: AtomicU64, pub resent: AtomicU64, pub sent: AtomicU64, pub rate: AtomicU64, pub waiting: AtomicU64 }
 struct Shared { inbox: Mutex<Inbox>, bell: Condvar, stats: Stats, kept: Mutex<VecDeque<((u8, u32), Vec<Bytes>)>> }
-pub struct Link { rt: Option<tokio::runtime::Runtime>, conn: quinn::Connection, ep: quinn::Endpoint, sh: Arc<Shared>, urgent: tokio::sync::mpsc::UnboundedSender<Bytes>, bulk: tokio::sync::mpsc::UnboundedSender<(bool, Vec<Bytes>)>, ids: Mutex<HashMap<u8, u32>>, o: Opts }
+pub struct Quic { rt: Option<tokio::runtime::Runtime>, conn: quinn::Connection, ep: quinn::Endpoint, sh: Arc<Shared>, urgent: tokio::sync::mpsc::UnboundedSender<Bytes>, bulk: tokio::sync::mpsc::UnboundedSender<(bool, Vec<Bytes>)>, ids: Mutex<HashMap<u8, u32>>, o: Opts }
 
 fn packets(kind: u8, id: u32, data: &[u8], spare: f64) -> Vec<Bytes> {
     let k = data.len().div_ceil(SHARD).max(1); let pad = k * SHARD - data.len();
@@ -82,9 +82,9 @@ fn rebuild(p: &Part) -> Option<Vec<u8>> {
     out.truncate(p.k * SHARD - p.pad); Some(out)
 }
 
-impl Link {
+impl Quic {
     /// Over a UDP socket whose path to `peer` is open. The server side waits for the other one.
-    pub fn open(sock: UdpSocket, peer: SocketAddr, server: bool, o: Opts) -> Result<Link, String> {
+    pub fn open(sock: UdpSocket, peer: SocketAddr, server: bool, o: Opts) -> Result<Quic, String> {
         use std::os::fd::AsRawFd;
         for x in [libc::SO_RCVBUF, libc::SO_SNDBUF] { for v in [8 << 20, 4 << 20, 2 << 20, 1 << 20 as libc::c_int] { if unsafe { libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, x, &v as *const _ as *const _, 4) } == 0 { break } } }
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -137,7 +137,7 @@ impl Link {
                 }
             }
         });
-        Ok(Link { rt: Some(rt), conn, ep, sh, urgent: utx, bulk: btx, ids: Default::default(), o })
+        Ok(Quic { rt: Some(rt), conn, ep, sh, urgent: utx, bulk: btx, ids: Default::default(), o })
     }
     /// Queues a message and returns its number (counted per kind).
     pub fn send(&self, kind: u8, data: &[u8]) -> u32 {
@@ -165,7 +165,7 @@ impl Link {
     pub fn rtt(&self) -> Duration { self.conn.rtt() }
     pub fn lost(&self) -> u64 { self.conn.stats().path.lost_packets }
 }
-impl Drop for Link { fn drop(&mut self) { self.conn.close(0u32.into(), b"bye"); if let Some(rt) = self.rt.take() { rt.block_on(async { let _ = tokio::time::timeout(Duration::from_millis(300), self.ep.wait_idle()).await; }); rt.shutdown_background(); } } }
+impl Drop for Quic { fn drop(&mut self) { self.conn.close(0u32.into(), b"bye"); if let Some(rt) = self.rt.take() { rt.block_on(async { let _ = tokio::time::timeout(Duration::from_millis(300), self.ep.wait_idle()).await; }); rt.shutdown_background(); } } }
 
 impl Shared {
     fn packet(&self, d: Bytes, urgent: &tokio::sync::mpsc::UnboundedSender<Bytes>, bulk: &tokio::sync::mpsc::UnboundedSender<(bool, Vec<Bytes>)>) {
@@ -272,3 +272,20 @@ pub unsafe extern "C" fn ln_accept(l: *const path::Listener, wait_ms: u64) -> *m
 /// # Safety: `l` from ln_open, not used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn ln_close(l: *mut Link) { drop(Box::from_raw(l)) }
+
+mod tcp;
+#[no_mangle]
+pub extern "C" fn ln_tcp_version() -> u32 { 1 }
+
+pub enum Link { Quic(Box<Quic>), Tcp(tcp::TcpLink) }
+impl Link {
+    pub fn open(sock: UdpSocket, peer: SocketAddr, server: bool, o: Opts) -> Result<Self, String> {
+        Quic::open(sock, peer, server, o).map(|q| Self::Quic(Box::new(q)))
+    }
+    pub fn send(&self, k:u8, data:&[u8])->u32 { match self { Self::Quic(q)=>q.send(k,data), Self::Tcp(t)=>t.send(k,data) } }
+    pub fn recv(&self, wait:Duration)->Result<Option<Message>,()> { match self { Self::Quic(q)=>q.recv(wait), Self::Tcp(t)=>t.recv(wait) } }
+    pub fn stats(&self)->&Stats { match self { Self::Quic(q)=>q.stats(), Self::Tcp(t)=>&t.stats } }
+    pub fn waiting(&self)->u64 { self.stats().waiting.load(Relaxed) }
+    pub fn rtt(&self)->Duration { match self { Self::Quic(q)=>q.rtt(), Self::Tcp(t)=>t.rtt } }
+    pub fn lost(&self)->u64 { match self { Self::Quic(q)=>q.lost(), Self::Tcp(_)=>0 } }
+}

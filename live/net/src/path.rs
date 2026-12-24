@@ -59,23 +59,32 @@ fn meet(relay: &str, what: &str) -> Result<(BufReader<TcpStream>, UdpSocket, Soc
 }
 /// The direct round trip to a server, in microseconds (median of 25).
 pub fn probe(relay: &str) -> Result<u64, String> {
+    if let Some(addr) = relay.strip_prefix("tcp://") { return crate::tcp::dial(addr, &key(), true).map(|(_,d)| d.as_micros() as u64).map_err(|e| e.to_string()); }
     let (_r, u, p) = meet(relay, "probe")?; let mut v = vec![]; let mut b = [0u8; 64]; u.set_read_timeout(Some(Duration::from_millis(300))).ok();
     for i in 0..25u8 { let t = Instant::now(); let _ = u.send_to(&[b'e', i, 0, 0], p); while let Ok((n, _)) = u.recv_from(&mut b) { if n == 4 && b[0] == b'e' && b[1] == i { v.push(t.elapsed().as_micros() as u64); break } } std::thread::sleep(Duration::from_millis(5)); }
     for _ in 0..3 { let _ = u.send_to(b"done", p); }
     v.sort(); if v.is_empty() { Err("no answer on the direct path".into()) } else { Ok(v[v.len() / 2]) }
 }
-pub fn connect(relay: &str, o: Opts) -> Result<Link, String> { let (_r, u, p) = meet(relay, "session")?; std::thread::sleep(Duration::from_millis(150)); Link::open(u, p, false, o) }
+pub fn connect(relay: &str, o: Opts) -> Result<Link, String> {
+    if let Some(addr) = relay.strip_prefix("tcp://") { return crate::tcp::dial(addr, &key(), false).and_then(|(s,d)| crate::tcp::link(s,d)).map_err(|e| e.to_string()); }
+    let (_r, u, p) = meet(relay, "session")?; std::thread::sleep(Duration::from_millis(150)); Link::open(u, p, false, o) }
 
 /// Takes sessions and answers probes, every connection on its own thread: one that says nothing holds up nobody else.
 pub struct Listener(std::sync::Mutex<std::sync::mpsc::Receiver<Link>>);
 impl Listener {
     pub fn new(port: u16, o: Opts) -> Result<Self, String> {
-        let l = TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())?; let (tx, rx) = std::sync::mpsc::channel(); let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tcp = match std::env::var("LIVE_TRANSPORT").as_deref() {
+            Ok("tcp") if !key().trim().is_empty() => true,
+            Ok("tcp") => return Err("TCP requires LIVE_KEY".into()),
+            Ok("quic") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("invalid LIVE_TRANSPORT".into()),
+        };
+        let l = TcpListener::bind((if tcp { "127.0.0.1" } else { "0.0.0.0" }, port)).map_err(|e| e.to_string())?; let (tx, rx) = std::sync::mpsc::channel(); let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || for t in l.incoming() {
             let Ok(t) = t else { std::thread::sleep(Duration::from_millis(20)); continue }; use std::sync::atomic::Ordering::SeqCst;
             if open.fetch_add(1, SeqCst) >= 64 { open.fetch_sub(1, SeqCst); continue }
             let (tx, open) = (tx.clone(), open.clone());
-            std::thread::spawn(move || { match Listener::serve(t, o) { Ok(Some(l)) => { let _ = tx.send(l); } Ok(None) => {} Err(e) => eprintln!("livenet: {e}") } open.fetch_sub(1, SeqCst); });
+            std::thread::spawn(move || { match if tcp { crate::tcp::serve(t, &key()).map_err(|e| e.to_string()) } else { Listener::serve(t, o) } { Ok(Some(l)) => { let _ = tx.send(l); } Ok(None) => {} Err(e) => eprintln!("livenet: {e}") } open.fetch_sub(1, SeqCst); });
         });
         Ok(Listener(std::sync::Mutex::new(rx)))
     }

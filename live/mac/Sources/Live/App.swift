@@ -144,7 +144,11 @@ import SwiftUI
         guard state != .off else { return }
         let e = endpoint
         if !Model.allowsVoice(local: ears.local, endpoint: e) && mic { mute() }
-        guard let relay = opt("relay") ?? e["relay"] else { state = .lost; retry(); return }; state = .connecting; setenv("LIVE_KEY", e["key"] ?? "", 1)
+        guard let relay = opt("relay") ?? e["relay"] else { state = .lost; retry(); return }
+        state = .connecting
+        if opt("relay")?.hasPrefix("tcp://") != true {
+            setenv("LIVE_KEY", e["key"] ?? "", 1)
+        }
         let eyes = eyes, hands = hands!, epoch = connectionEpoch
         Task.detached {
             let s = Session(relay: relay, eyes: eyes, hands: hands)
